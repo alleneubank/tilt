@@ -2,41 +2,49 @@
 
 > **Fork disclaimer (`alleneubank/tilt`)**  
 > This repository is a **fork** of [tilt-dev/tilt](https://github.com/tilt-dev/tilt).
-> It carries performance work aimed at **canton-scale** localnets (heavy Compose/k8s
-> log volume, ~170+ resources): daemon log-ingress backpressure and store clamps,
-> plus HUD log-pane / resource-list virtualization (see [`web/SPEC.md`](web/SPEC.md)).
+> On top of upstream v0.38.0 it carries two performance changes for
+> **canton-scale** localnets (heavy Compose/k8s log volume, ~170+ resources):
+>
+> - **Store log-ingress backpressure** (`internal/store`): log actions wait when
+>   more than 32 MiB of log payload is queued ahead of the reducer, so a burst of
+>   log replay cannot grow Tilt's memory without limit.
+> - **HUD log-pane virtualization** (`web/src/OverviewLogPane.tsx`,
+>   `web/src/LogStore.ts`): the log pane renders only the visible window of
+>   lines (contract in [`web/SPEC.md`](web/SPEC.md)).
+>
+> Resource-list virtualization (sidebar and overview table) is **not** carried
+> on this line: upstream v0.38.0 replaced the sidebar with a details drawer
+> beside the table, so that work no longer applies. The REQ-HUDPERF list and
+> table requirements in `web/SPEC.md` are not implemented here.
 >
 > **Many of these commits are not intended for upstream.** Commits that exist only
 > for this fork use the subject prefix **`[fork]`** (packaging, overlay releases,
 > this workflow). Upstreamable candidates keep normal conventional subjects and
 > may still need re-shaping before a tilt-dev PR. Policy: [`AGENTS.md`](AGENTS.md).
 >
-> **Install / pin:** linux/amd64 fork releases are published as prerelease tags
-> `v0.37.5-fork.<date>.g<sha>` (never GitHub “latest”). Consumers typically pin via
-> [`tilt-overlay`](https://github.com/alleneubank/tilt-overlay). Current dogfood
-> pin example: `0.37.5-fork.20260722.gb4791412e`.
+> **Install / pin:** fork releases for linux x86_64, mac arm64 and mac x86_64 are
+> published as prerelease tags `v<upstream base>-fork.<date>.g<sha>` (never GitHub
+> “latest”), built by [`hack/release-fork.sh`](hack/release-fork.sh). Consumers
+> typically pin via [`tilt-overlay`](https://github.com/alleneubank/tilt-overlay).
 >
-> ### Benchmark results (hermetic HUD map, tilt-web-perf)
+> ### Benchmarks against upstream v0.38.0
 >
-> Measured on release-equivalent builds with scrubbed canton-scale fixtures
-> (`k3d` + log-only podmonitor replay). Metric: **raw long-task duration**
-> (main-thread) unless noted. Floors and full map live in the sibling
-> [tilt-web-perf](https://github.com/alleneubank/tilt-web-perf) harness.
+> Same harnesses on both sides; upstream v0.38.0 (`56d5c6be5`) against this
+> fork rebased onto it.
 >
-> | Journey | Pre-M5 (red) | Post-M5 (shipped evidence) | Gate |
-> | --- | ---: | ---: | ---: |
-> | Cold-start raw long-task | **984 ms** | **428 / 426 ms** | ≤ 492 ms |
-> | All-logs firehose raw long-task | **1556 ms** | **439 / 423 ms** | ≤ 778 ms |
-> | Busy-resource retained heap slope | **15.27 MB/min** (absolute red) | **3.01 MB/min** | ≤ 5 MB/min |
+> | Measure | Upstream v0.38.0 | This fork |
+> | --- | ---: | ---: |
+> | Tilt memory peak at log-stream startup, 8 KiB lines, 3 runs | 869–1,516 MiB | 295–309 MiB |
+> | Tilt steady memory, 10-minute log storm (~5 MB/s) | 157–192 MiB | 118–153 MiB |
+> | HUD all-logs firehose, raw long task, 3 runs | 487–699 ms | 50–56 ms |
+> | HUD all-logs firehose, peak JS heap | 548–813 MB | 39–55 MB |
+> | HUD all-logs firehose, peak DOM nodes | 76k–106k | ~4k |
 >
-> Additional product floors verified with the same program: log pane mounts at
-> most **750** rendered lines with full history still reachable; return-to-tail
-> after scrolling up (`e2e:log-pane`). Whole-HUD overview/sidebar mount bounds
-> under ~176-resource scale are specified in `web/SPEC.md` (REQ-HUDPERF-*).
->
-> Engine-side log pipeline work (store ingress clamp / backpressure) was
-> validated on earlier hermetic soaks and monorepo localnet dogfood; the table
-> above is the ratified **HUD** map-gate evidence for the virtualization pass.
+> Engine numbers come from `hack/log-only-podmonitor-perf.sh` (stream mode,
+> 6 log producers, 48 resources, k3d). HUD numbers come from the
+> [tilt-web-perf](https://github.com/alleneubank/tilt-web-perf) bench replaying
+> one synthetic 99-resource recording to both web bundles. Neither reached
+> canton's ~11 MB/s log rate or ~170 resources.
 
 <img src="assets/logo-wordmark.png" width="250">
 
