@@ -16,6 +16,10 @@ const fieldNameProgressId = "progressID"
 
 const defaultMaxLogLength = 2 * 1000 * 1000
 
+// A finished line counts as at least this long. Otherwise, a program that prints
+// very short lines could fill the LogStore with a million of them.
+export const minLineLength = 34
+
 // Index all warnings and errors by span.
 export type LogAlert = {
   lineIndex: number
@@ -37,6 +41,9 @@ type LogSpan = {
   firstLineIndex: number
   lastLineIndex: number
   alerts: LogAlert[]
+
+  // Whether truncation has cut any line of this span.
+  hasCut: boolean
 }
 
 type LogWarning = {
@@ -45,7 +52,14 @@ type LogWarning = {
   text: string
 }
 
+// Segments are numbered as they arrive. The number of the first one identifies
+// the line, and the others take it over. So a line keeps its id when the LogStore
+// truncates and rebuilds its lines, even if its beginning is cut. The length is
+// what the segment counts for in truncation.
+type NumberedSegment = LogSegment & { lineId: number; length: number }
+
 class StoredLine {
+  id: number
   spanId: string
   time: string
   text: string
@@ -53,7 +67,8 @@ class StoredLine {
   anchor: boolean
   fields: { [key: string]: string } | null
 
-  constructor(seg: LogSegment) {
+  constructor(seg: NumberedSegment) {
+    this.id = seg.lineId
     this.spanId = seg.spanId || defaultSpanId
     this.time = seg.time ?? ""
     this.text = seg.text ?? ""
@@ -78,6 +93,26 @@ class StoredLine {
   }
 }
 
+// The index of the first item whose value is this or higher. The items must be in
+// the order of their values.
+export function indexFrom<T>(
+  items: T[],
+  value: number,
+  valueOf: (item: T) => number
+): number {
+  let low = 0
+  let high = items.length
+  while (low < high) {
+    let mid = (low + high) >> 1
+    if (valueOf(items[mid]) < value) {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  return low
+}
+
 export enum LogUpdateAction {
   append,
   truncate,
@@ -97,7 +132,8 @@ class LogStore implements LogAlertIndex {
 
   // These are held in-memory so we can send them on snapshot, and are
   // also used to help with incremental log rendering.
-  segments: LogSegment[]
+  segments: NumberedSegment[]
+  lastSegmentId: number = 0
 
   // A map of segment indices to the line indices that they rendered.
   segmentToLine: number[]
@@ -110,6 +146,12 @@ class LogStore implements LogAlertIndex {
   lineCache: { [key: number]: LogLine }
 
   updateCallbacks: callback[]
+
+  // Raised whenever the lines change.
+  revision: number = 0
+
+  // Raised whenever someone clears logs, as opposed to truncation.
+  clearCount: number = 0
 
   // Track log length, for truncation.
   logLength: number = 0
@@ -206,13 +248,18 @@ class LogStore implements LogAlertIndex {
           firstLineIndex: -1,
           lastLineIndex: -1,
           alerts: [],
+          hasCut: false,
         }
       }
     }
 
     newSegments.forEach((segment) => {
-      if (segment) this.addSegment(segment)
+      if (segment) {
+        let lineId = ++this.lastSegmentId
+        this.addSegment({ ...segment, lineId, length: 0 })
+      }
     })
+    this.revision++
 
     this.invokeUpdateCallbacks({
       action: LogUpdateAction.append,
@@ -244,15 +291,28 @@ class LogStore implements LogAlertIndex {
     })
   }
 
-  private addSegment(newSegment: LogSegment) {
+  private addSegment(newSegment: NumberedSegment) {
     // workaround firestore bug. see comments on defaultSpanId.
     newSegment.spanId = newSegment.spanId || defaultSpanId
     this.segments.push(newSegment)
-    this.logLength += newSegment.text?.length || 0
 
     let candidate = new StoredLine(newSegment)
     let spanId = candidate.spanId
     let span = this.spans[spanId]
+    let lastLine = this.lines[span?.lastLineIndex]
+    let isContinued =
+      lastLine && !lastLine.isComplete() && lastLine.canContinueLine(candidate)
+
+    newSegment.length = candidate.text.length
+    if (candidate.isComplete()) {
+      let lengthBefore = isContinued ? lastLine.text.length : 0
+      newSegment.length = Math.max(
+        newSegment.length,
+        minLineLength - lengthBefore
+      )
+    }
+    this.logLength += newSegment.length
+
     if (!span) {
       // If we don't have the span for this log, we can't meaningfully print it,
       // so just drop it. This means that there's a bug on the server, and
@@ -265,18 +325,19 @@ class LogStore implements LogAlertIndex {
       isStartingNewLine = true
       this.segmentToLine.push(this.lines.length)
     } else {
-      let line = this.lines[span.lastLineIndex]
       let overwriteIndex = this.maybeOverwriteLine(candidate, span)
       if (overwriteIndex !== -1) {
         this.segmentToLine.push(overwriteIndex)
+        newSegment.lineId = this.lines[overwriteIndex].id
         return
-      } else if (line.isComplete() || !line.canContinueLine(candidate)) {
+      } else if (!isContinued) {
         isStartingNewLine = true
         this.segmentToLine.push(this.lines.length)
       } else {
-        line.text += candidate.text
+        lastLine.text += candidate.text
         delete this.lineCache[span.lastLineIndex]
         this.segmentToLine.push(span.lastLineIndex)
+        newSegment.lineId = lastLine.id
         return
       }
     }
@@ -307,6 +368,8 @@ class LogStore implements LogAlertIndex {
       return
     }
 
+    this.revision++
+    this.clearCount++
     this.logLength = 0
     this.lines = []
     this.lineCache = []
@@ -378,19 +441,17 @@ class LogStore implements LogAlertIndex {
     return -1
   }
 
+  // Whether the store still has the line with this id.
+  hasLine(id: number): boolean {
+    return this.lines[indexFrom(this.lines, id, (l) => l.id)]?.id === id
+  }
+
   allLog(): LogLine[] {
     return this.logHelper(this.spans, 0).lines
   }
 
   allLogPatchSet(checkpoint: number): LogPatchSet {
     return this.logHelper(this.spans, checkpoint)
-  }
-
-  // Read the newest stored lines without first materializing the complete log.
-  // This is intentionally a checkpoint-zero snapshot: callers use it to mount
-  // a compact follow-mode tail, then use the ordinary patch API for updates.
-  allLogTailPatchSet(limit: number): LogPatchSet {
-    return this.tailLogHelper(this.spans, limit)
   }
 
   spanLog(spanIds: string[]): LogLine[] {
@@ -523,60 +584,15 @@ class LogStore implements LogAlertIndex {
     return this.logHelper(spans, checkpoint)
   }
 
-  manifestLogTailPatchSet(mn: string, limit: number): LogPatchSet {
-    return this.tailLogHelper(this.spansForManifest(mn), limit)
-  }
-
   starredLogPatchSet(stars: string[], checkpoint: number): LogPatchSet {
-    return this.logHelper(this.spansForManifests(stars), checkpoint)
-  }
-
-  starredLogTailPatchSet(stars: string[], limit: number): LogPatchSet {
-    return this.tailLogHelper(this.spansForManifests(stars), limit)
-  }
-
-  private spansForManifests(manifests: string[]): {
-    [key: string]: LogSpan
-  } {
     let result: { [key: string]: LogSpan } = {}
     for (let spanId in this.spans) {
       let span = this.spans[spanId]
-      if (manifests.includes(span.manifestName)) {
+      if (stars.includes(span.manifestName)) {
         result[spanId] = span
       }
     }
-    return result
-  }
-
-  private tailLogHelper(
-    spansToLog: { [key: string]: LogSpan },
-    limit: number
-  ): LogPatchSet {
-    if (!Number.isSafeInteger(limit) || limit <= 0) {
-      throw new Error(
-        `Tail log limit must be a positive safe integer, got ${limit}`
-      )
-    }
-
-    // Scan stored lines from the tail so the cache and result stay bounded by
-    // the requested window. Reverse once at the boundary to preserve the
-    // chronological identity order required by the renderer.
-    let newestFirst: LogLine[] = []
-    for (
-      let i = this.lines.length - 1;
-      i >= 0 && newestFirst.length < limit;
-      i--
-    ) {
-      let storedLine = this.lines[i]
-      let span = spansToLog[storedLine.spanId]
-      if (!span) {
-        continue
-      }
-      newestFirst.push(this.materializeLogLine(i, storedLine, span))
-    }
-
-    newestFirst.reverse()
-    return { lines: newestFirst, checkpoint: this.segments.length }
+    return this.logHelper(result, checkpoint)
   }
 
   // Return all the logs for the given options.
@@ -670,40 +686,33 @@ class LogStore implements LogAlertIndex {
         continue
       }
 
-      result.push(this.materializeLogLine(i, storedLine, span))
+      let line = this.lineCache[i]
+      if (!line) {
+        let text = storedLine.text
+        // strip off the newline
+        if (text[text.length - 1] === "\n") {
+          text = text.substring(0, text.length - 1)
+        }
+        line = {
+          text: text,
+          level: storedLine.level,
+          manifestName: span.manifestName,
+          buildEvent: storedLine.fields?.buildEvent,
+          spanId: spanId,
+          storedLineIndex: i,
+          id: storedLine.id,
+        }
+
+        this.lineCache[i] = line
+      }
+
+      result.push(line)
     }
 
     return {
       lines: result,
       checkpoint: this.segments.length,
     }
-  }
-
-  private materializeLogLine(
-    storedLineIndex: number,
-    storedLine: StoredLine,
-    span: LogSpan
-  ): LogLine {
-    let line = this.lineCache[storedLineIndex]
-    if (line) {
-      return line
-    }
-
-    let text = storedLine.text
-    // The renderer receives a logical line without its storage delimiter.
-    if (text[text.length - 1] === "\n") {
-      text = text.substring(0, text.length - 1)
-    }
-    line = {
-      text,
-      level: storedLine.level,
-      manifestName: span.manifestName,
-      buildEvent: storedLine.fields?.buildEvent,
-      spanId: storedLine.spanId,
-      storedLineIndex,
-    }
-    this.lineCache[storedLineIndex] = line
-    return line
   }
 
   // After a log hits its limit, we need to truncate it to keep it small
@@ -733,7 +742,7 @@ class LogStore implements LogAlertIndex {
           weight = { name, byteCount: 0, start: segment.time || "" }
           manifestWeights[name] = weight
         }
-        weight.byteCount += segment.text?.length || 0
+        weight.byteCount += segment.length
       }
     }
 
@@ -752,16 +761,15 @@ class LogStore implements LogAlertIndex {
 
     // Lastly, go through all the segments, and truncate the manifests
     // where we said we would.
-    let newSegments = []
-    let trimmedSegmentCount = 0
+    let newSegments: NumberedSegment[] = []
+    let cutSegments: NumberedSegment[] = []
     for (let i = this.segments.length - 1; i >= 0; i--) {
       let segment = this.segments[i]
       let span = this.spans[segment.spanId || defaultSpanId]
       let mn = span?.manifestName || ""
-      let len = segment.text?.length || 0
-      manifestWeights[mn].byteCount -= len
+      manifestWeights[mn].byteCount -= segment.length
       if (manifestWeights[mn].byteCount < 0) {
-        trimmedSegmentCount++
+        cutSegments.push(segment)
         continue
       }
 
@@ -769,8 +777,11 @@ class LogStore implements LogAlertIndex {
     }
 
     newSegments.reverse()
+    // If the beginning of a line is cut, the rest of it moves to its place.
+    newSegments.sort((a, b) => a.lineId - b.lineId)
 
     // Reset the state of the logstore.
+    this.revision++
     this.logLength = 0
     this.lines = []
     this.lineCache = []
@@ -785,6 +796,12 @@ class LogStore implements LogAlertIndex {
     this.segments = []
     for (const segment of newSegments) {
       this.addSegment(segment)
+    }
+    for (const { spanId, lineId } of cutSegments) {
+      let span = this.spans[spanId || defaultSpanId]
+      if (span && !this.hasLine(lineId)) {
+        span.hasCut = true
+      }
     }
 
     this.invokeUpdateCallbacks({

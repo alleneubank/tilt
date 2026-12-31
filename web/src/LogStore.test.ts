@@ -1,5 +1,5 @@
 import { logLinesToString } from "./logs"
-import LogStore from "./LogStore"
+import LogStore, { minLineLength } from "./LogStore"
 import type { LogSegment, LogSpan } from "./webview"
 
 describe("LogStore", () => {
@@ -190,129 +190,6 @@ describe("LogStore", () => {
     })
     expect(logLinesToString(logs.allLog(), true)).toEqual(
       "line1\nline2\nline3\nline4\nline5"
-    )
-  })
-
-  it("reads bounded chronological tails without materializing preceding lines", () => {
-    let logs = new LogStore()
-    let segments: LogSegment[] = []
-    for (let i = 0; i < 100; i++) {
-      segments.push({
-        spanId: i % 2 === 0 ? "fe" : "be",
-        text: `line ${i}\n`,
-        time: now(),
-      })
-    }
-    logs.append({
-      spans: {
-        fe: { manifestName: "fe" },
-        be: { manifestName: "be" },
-        empty: { manifestName: "empty" },
-      },
-      segments,
-      fromCheckpoint: 0,
-      toCheckpoint: segments.length,
-    })
-
-    let allTail = logs.allLogTailPatchSet(3)
-    expect(allTail.checkpoint).toEqual(segments.length)
-    expect(allTail.lines.map((line) => line.text)).toEqual([
-      "line 97",
-      "line 98",
-      "line 99",
-    ])
-    expect(Object.keys(logs.lineCache)).toHaveLength(3)
-
-    let manifestTail = logs.manifestLogTailPatchSet("fe", 3)
-    expect(manifestTail.lines.map((line) => line.storedLineIndex)).toEqual([
-      94, 96, 98,
-    ])
-    expect(manifestTail.lines.map((line) => line.text)).toEqual([
-      "line 94",
-      "line 96",
-      "line 98",
-    ])
-
-    let starredTail = logs.starredLogTailPatchSet(["be"], 2)
-    expect(starredTail.lines.map((line) => line.storedLineIndex)).toEqual([
-      97, 99,
-    ])
-    expect(logs.manifestLogTailPatchSet("empty", 3)).toEqual({
-      lines: [],
-      checkpoint: segments.length,
-    })
-    expect(logs.starredLogTailPatchSet([], 3)).toEqual({
-      lines: [],
-      checkpoint: segments.length,
-    })
-  })
-
-  it("returns nonempty filtered tails shorter than their limit", () => {
-    let logs = new LogStore()
-    logs.append({
-      spans: { "": {}, fe: { manifestName: "fe" } },
-      segments: [
-        newGlobalSegment("before\n"),
-        newManifestSegment("fe", "only fe line\n"),
-        newGlobalSegment("after\n"),
-      ],
-      fromCheckpoint: 0,
-      toCheckpoint: 3,
-    })
-
-    let tail = logs.manifestLogTailPatchSet("fe", 3)
-    expect(tail.checkpoint).toEqual(3)
-    expect(tail.lines.map((line) => [line.storedLineIndex, line.text])).toEqual(
-      [[1, "only fe line"]]
-    )
-  })
-
-  it("keeps tail progress rewrites current and rejects invalid limits", () => {
-    let logs = new LogStore()
-    logs.append({
-      spans: { fe: { manifestName: "fe" } },
-      segments: [
-        {
-          spanId: "fe",
-          text: "progress pending\n",
-          time: now(),
-          fields: { progressID: "build" },
-        },
-      ],
-      fromCheckpoint: 0,
-      toCheckpoint: 1,
-    })
-    logs.append({
-      spans: { fe: { manifestName: "fe" } },
-      segments: [
-        {
-          spanId: "fe",
-          text: "progress complete\n",
-          time: now(),
-          fields: { progressID: "build" },
-        },
-        { spanId: "fe", text: "newer line\n", time: now() },
-      ],
-      fromCheckpoint: 1,
-      toCheckpoint: 3,
-    })
-
-    let tail = logs.manifestLogTailPatchSet("fe", 2)
-    expect(tail.lines.map((line) => [line.storedLineIndex, line.text])).toEqual(
-      [
-        [0, "progress complete"],
-        [1, "newer line"],
-      ]
-    )
-    expect(logs.manifestLogPatchSet("fe", tail.checkpoint)).toEqual({
-      lines: [],
-      checkpoint: 3,
-    })
-    expect(() => logs.allLogTailPatchSet(0)).toThrow(
-      "Tail log limit must be a positive safe integer"
-    )
-    expect(() => logs.allLogTailPatchSet(-1)).toThrow(
-      "Tail log limit must be a positive safe integer"
     )
   })
 
@@ -545,6 +422,153 @@ describe("LogStore", () => {
     )
   })
 
+  it("keeps line ids when it truncates", () => {
+    let logs = new LogStore()
+    logs.append({
+      spans: {
+        quiet: { manifestName: "quiet" },
+        noisy: { manifestName: "noisy" },
+      },
+      segments: [
+        newManifestSegment("quiet", "quiet\n"),
+        ...Array.from({ length: 100 }, (_, i) =>
+          newManifestSegment("noisy", `noisy ${i}\n`)
+        ),
+      ],
+    })
+    let ids = new Map(logs.allLog().map((line) => [line.text, line.id]))
+    expect(ids.get("quiet")).toEqual(1)
+    expect(ids.get("noisy 99")).toEqual(101)
+
+    logs.maxLogLength = 400
+    logs.ensureMaxLength()
+    let left = logs.allLog()
+    expect(left.length).toBeLessThan(50)
+    expect(left[0].text).toEqual("quiet")
+    left.forEach((line) => expect(line.id).toEqual(ids.get(line.text)))
+
+    // Only the noisy resource lost lines.
+    expect(logs.spans.quiet.hasCut).toEqual(false)
+    expect(logs.spans.noisy.hasCut).toEqual(true)
+    expect(logs.hasLine(left[1].id)).toEqual(true)
+    expect(logs.hasLine(left[1].id - 1)).toEqual(false)
+  })
+
+  it("keeps the id of a line whose beginning is cut", () => {
+    let logs = new LogStore()
+    logs.maxLogLength = 10000
+    let append = (spanId: string, text: string) =>
+      logs.append({
+        spans: { [spanId]: { manifestName: spanId } },
+        segments: [newManifestSegment(spanId, text)],
+        fromCheckpoint: logs.checkpoint,
+        toCheckpoint: logs.checkpoint + 1,
+      })
+    append("quiet", "before\n")
+    append("endless", "start")
+    append("quiet", "after\n")
+    for (let i = 0; i < 30; i++) {
+      append("endless", "x".repeat(1000))
+    }
+
+    let lines = logs.allLog()
+    expect(lines.map((line) => line.id)).toEqual([1, 2, 3])
+    expect(lines[0].text).toEqual("before")
+    expect(lines[1].text).toMatch(/^x+$/)
+    expect(lines[2].text).toEqual("after")
+    expect(logs.spans.endless.hasCut).toEqual(false)
+
+    append("endless", "end\n")
+    expect(logs.allLog()[1].text).toMatch(/^x+end$/)
+  })
+
+  // The LogStore gets lines in chunks, or all at once after a reload.
+  function appendInChunks(
+    logs: LogStore,
+    mn: string,
+    lines: string[],
+    size: number,
+    time = "2026-01-01T00:00:00Z"
+  ) {
+    for (let i = 0; i < lines.length; i += size) {
+      let chunk = lines.slice(i, i + size)
+      logs.append({
+        spans: { [mn]: { manifestName: mn } },
+        segments: chunk.map((line) => ({
+          ...newManifestSegment(mn, line),
+          time,
+        })),
+        fromCheckpoint: logs.checkpoint,
+        toCheckpoint: logs.checkpoint + chunk.length,
+      })
+    }
+  }
+
+  it("keeps 2MB of text", () => {
+    let logs = new LogStore()
+    let line = "x".repeat(89) + "\n"
+    appendInChunks(logs, "a", new Array(22000).fill(line), 500)
+    expect(logs.lines.length).toEqual(22000)
+  })
+
+  it.each([300, 100000])(
+    "keeps a whole log beside a longer one, in chunks of %d",
+    (size) => {
+      let logs = new LogStore()
+      let noise = Array.from(
+        { length: 66000 },
+        (_, i) =>
+          `12:00:00 1234567 line ${10000000 + i} worker received event\n`
+      )
+      let archive = Array.from(
+        { length: 12000 },
+        (_, i) =>
+          `record ${10000 + i} ${i % 1000 ? "regular" : "juniper"}` +
+          " - loading inventory for store 10993 at the central warehouse\n"
+      )
+      appendInChunks(logs, "noise", noise, size)
+      appendInChunks(logs, "archive", archive, size, "2026-01-01T00:01:00Z")
+      let found = logs
+        .manifestLog("archive")
+        .filter((line) => line.text.includes("juniper"))
+      expect(found).toHaveLength(12)
+    }
+  )
+
+  it("counts short lines like lines of 34 characters", () => {
+    let archive = new Array(12000).fill("x".repeat(84) + "\n")
+    let keptBeside = (noisyLine: string) => {
+      let logs = new LogStore()
+      appendInChunks(logs, "archive", archive, 500)
+      let noise = new Array(48000).fill(noisyLine)
+      appendInChunks(logs, "noisy", noise, 500, "2026-01-01T00:01:00Z")
+      return ["archive", "noisy"].map((mn) => logs.manifestLog(mn).length)
+    }
+    let kept = keptBeside("x".repeat(33) + "\n")
+    expect(kept[0]).toBeGreaterThan(0)
+    expect(keptBeside("xxxx\n")).toEqual(kept)
+  })
+
+  it("counts a line in several pieces like a whole one", () => {
+    let length = (...pieces: string[]) => {
+      let logs = new LogStore()
+      appendInChunks(logs, "a", pieces, 1)
+      return logs.logLength
+    }
+    expect(length("x".repeat(49) + "\n")).toEqual(50)
+    expect(length("x".repeat(20), "x".repeat(29), "\n")).toEqual(50)
+    expect(length("xxxx\n")).toEqual(34)
+    expect(length("xx", "xx", "\n")).toEqual(34)
+    expect(length("xx", "xx")).toEqual(4)
+  })
+
+  it("limits how many short lines it keeps", () => {
+    let logs = new LogStore()
+    appendInChunks(logs, "a", new Array(300000).fill("\n"), 10000)
+    expect(logs.lines.length).toBeGreaterThanOrEqual(29000)
+    expect(logs.lines.length).toBeLessThanOrEqual(60000)
+  })
+
   it("truncates output for snapshots", () => {
     let logs = new LogStore()
 
@@ -650,7 +674,7 @@ describe("LogStore", () => {
 
   it("truncates output for snapshots", () => {
     let logs = new LogStore()
-    logs.maxLogLength = 40
+    logs.maxLogLength = 5 * minLineLength
 
     logs.append({
       spans: {
@@ -688,11 +712,6 @@ describe("LogStore", () => {
 
     expect(logLinesToString(logs.allLog(), true)).toEqual(
       "fe          ┊ build 1\nbe          ┊ build 7\nglobal line 1"
-    )
-    let tail = logs.manifestLogTailPatchSet("be", 2)
-    expect(tail.checkpoint).toEqual(3)
-    expect(tail.lines.map((line) => [line.storedLineIndex, line.text])).toEqual(
-      [[1, "build 7"]]
     )
   })
 

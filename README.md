@@ -2,20 +2,27 @@
 
 > **Fork disclaimer (`alleneubank/tilt`)**  
 > This repository is a **fork** of [tilt-dev/tilt](https://github.com/tilt-dev/tilt).
-> On top of upstream v0.38.0 it carries two performance changes for
-> **canton-scale** localnets (heavy Compose/k8s log volume, ~170+ resources):
+> On top of upstream v0.38.0 it carries three changes for projects whose
+> programs write a lot of log output:
 >
-> - **Store log-ingress backpressure** (`internal/store`): log actions wait when
->   more than 32 MiB of log payload is queued ahead of the reducer, so a burst of
->   log replay cannot grow Tilt's memory without limit.
-> - **HUD log-pane virtualization** (`web/src/OverviewLogPane.tsx`,
->   `web/src/LogStore.ts`): the log pane renders only the visible window of
->   lines (contract in [`web/SPEC.md`](web/SPEC.md)).
->
-> Resource-list virtualization (sidebar and overview table) is **not** carried
-> on this line: upstream v0.38.0 replaced the sidebar with a details drawer
-> beside the table, so that work no longer applies. The REQ-HUDPERF list and
-> table requirements in `web/SPEC.md` are not implemented here.
+> - **One queue worker** (`internal/store/store.go`): a burst of actions starts
+>   one goroutine, not one for each action.
+> - **A limit on waiting program output** (`internal/store/stream_logger.go`):
+>   each container, local program or build has 512 KB of room in the store's
+>   queue. When its room is full, it waits up to 5 seconds, then output is
+>   dropped, and the log says so and says how much. A very fast program can push
+>   that message out of Tilt's log history before you see it. What Tilt itself
+>   writes into the log of a build or a deploy, such as the headers of its steps,
+>   shares that room, so it can wait or be dropped too. Output of `local()` in a
+>   Tiltfile is not limited.
+> - **A shorter log page** (`web/src/OverviewLogPane.tsx`,
+>   `web/src/LogStore.ts`): while the log pane follows a log, it keeps only the
+>   newest lines on the page. While you read older lines, your place is kept. The
+>   browser keeps 2 MB of text, as upstream does, but a line shorter than 34
+>   characters counts as 34. So a noisy program with very short lines takes from
+>   other logs what it would take upstream with lines of 34 characters, never
+>   more. When a log loses lines, a notice at the top says so while you read. It
+>   doesn't say where.
 >
 > **Many of these commits are not intended for upstream.** Commits that exist only
 > for this fork use the subject prefix **`[fork]`** (packaging, overlay releases,
@@ -27,24 +34,24 @@
 > “latest”), built by [`hack/release-fork.sh`](hack/release-fork.sh). Consumers
 > typically pin via [`tilt-overlay`](https://github.com/alleneubank/tilt-overlay).
 >
-> ### Benchmarks against upstream v0.38.0
+> ### Measurements against upstream v0.38.0
 >
-> Same harnesses on both sides; upstream v0.38.0 (`56d5c6be5`) against this
-> fork rebased onto it.
+> Same tests on both sides, on one busy 32-core Linux machine.
 >
 > | Measure | Upstream v0.38.0 | This fork |
 > | --- | ---: | ---: |
-> | Tilt memory peak at log-stream startup, 8 KiB lines, 3 runs | 869–1,516 MiB | 295–309 MiB |
-> | Tilt steady memory, 10-minute log storm (~5 MB/s) | 157–192 MiB | 118–153 MiB |
-> | HUD all-logs firehose, raw long task, 3 runs | 487–699 ms | 50–56 ms |
-> | HUD all-logs firehose, peak JS heap | 548–813 MB | 39–55 MB |
-> | HUD all-logs firehose, peak DOM nodes | 76k–106k | ~4k |
+> | Store memory peak, 8 programs writing 64-byte lines without pause, 2 runs | 3,943–5,221 MiB | 37–40 MiB |
+> | `tilt ci` memory peak, two servers and a job writing without pause, 1 run | 4,554 MiB | 173 MiB |
+> | Tilt memory, median, Kubernetes session at about 7.5 MB/s, 1 run | 199 MiB | 198 MiB |
+> | Log pane, main-thread time per second, 10,000 lines/s, median of 3 | 925 ms | 82 ms |
+> | Log pane, the same at 20 lines/s after 12,000 lines | 772 ms | 45 ms |
+> | Log pane, the same in the 2 s after scrolling up into 12,000 lines | 180 ms | 289 ms |
+> | Log pane, elements on the page after 12,000 lines | 36,947 | 941 |
 >
-> Engine numbers come from `hack/log-only-podmonitor-perf.sh` (stream mode,
-> 6 log producers, 48 resources, k3d). HUD numbers come from the
-> [tilt-web-perf](https://github.com/alleneubank/tilt-web-perf) bench replaying
-> one synthetic 99-resource recording to both web bundles. Neither reached
-> canton's ~11 MB/s log rate or ~170 resources.
+> Two costs to know: memory at a rate that Tilt can keep up with is no lower
+> than upstream's. When you scroll up, the older lines come back in steps, about
+> 6 seconds for 12,000 lines, and only then can the browser's own search find
+> them.
 
 <img src="assets/logo-wordmark.png" width="250">
 

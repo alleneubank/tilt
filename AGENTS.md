@@ -68,6 +68,6 @@ bumps, upstream merge) remains a **human boundary**.
   distinction in subjects.
 - Do not delete or rewrite published `-fork` release tags without explicit
   human order.
-- `web/SPEC.md` and other product contracts for in-flight work may live on
+- Product contracts for in-flight work may live on
   `master` without a `[fork]` prefix when they describe code that might later
   be upstreamed; pure process docs for the fork use `[fork]`.
