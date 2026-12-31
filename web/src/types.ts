@@ -140,7 +140,12 @@ export type LogLine = {
   spanId: string
 
   // The index of this line in the LogStore StoredLine list.
+  // Changes when the LogStore truncates.
   storedLineIndex: number
+
+  // Identifies this line for as long as the LogStore keeps it. Later lines have
+  // higher ids. The first id is 1.
+  id: number
 }
 
 // Instructions on how to patch an existing log stream with new logs.

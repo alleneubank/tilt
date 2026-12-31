@@ -4,11 +4,7 @@ import styled, { keyframes } from "styled-components"
 import { FilterSet, filterSetsEqual } from "./logfilters"
 import "./LogLine.scss"
 import "./LogPane.scss"
-import LogStore, {
-  LogUpdateAction,
-  LogUpdateEvent,
-  useLogStore,
-} from "./LogStore"
+import LogStore, { indexFrom, minLineLength, useLogStore } from "./LogStore"
 import { DISPLAY_LOG_PROLOGUE_LENGTH, LogDisplay } from "./logs"
 import PathBuilder, { usePathBuilder } from "./PathBuilder"
 import { RafContext, useRaf } from "./raf"
@@ -27,9 +23,16 @@ type OverviewLogComponentProps = {
   raf: RafContext
   filterSet: FilterSet
   navigate: ReturnType<typeof useNavigate>
-  scrollToStoredLineIndex: number | null
+  scrollToLineId: number | null
   starredResources: string[]
 }
+
+let LogPaneFrame = styled.div`
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+`
 
 let LogPaneRoot = styled.section`
   padding: 0 0 ${SizeUnit(0.25)} 0;
@@ -59,6 +62,20 @@ let LogEnd = styled.div`
   padding-top: ${SizeUnit(0.25)};
   padding-left: ${SizeUnit(0.625)};
   font-size: var(--log-font-scale);
+`
+
+let NewerLinesButton = styled.button`
+  position: absolute;
+  right: ${SizeUnit(0.5)};
+  bottom: ${SizeUnit(0.5)};
+  z-index: 2;
+  padding: ${SizeUnit(0.125)} ${SizeUnit(0.5)};
+  color: ${Color.white};
+  background-color: ${Color.gray30};
+  border: 1px solid ${Color.blue};
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
 `
 
 let anser = new Anser()
@@ -97,7 +114,7 @@ function newLineEl(
     classes.push("is-buildEvent-fallback")
   }
   let span = document.createElement("span")
-  span.setAttribute("data-sl-index", String(line.storedLineIndex))
+  span.setAttribute("data-line-id", String(line.id))
   span.classList.add(...classes)
 
   if (showManifestPrefix && buildEvent !== "init") {
@@ -127,47 +144,42 @@ function newLineEl(
   return span
 }
 
-// An index of lines such that lets us find:
-// - The next line
-// - The previous line
-// - The line by stored line index.
-type LineHashListEntry = {
-  prev?: LineHashListEntry | null
-  next?: LineHashListEntry | null
+// A line that belongs on the page.
+type Item = {
+  // The order on the page. This is the id of the line, except for lines that lead
+  // up to an alert: they have the last keys before it.
+  key: number
   line: LogLine
-  el?: Element
 }
 
-class LineHashList {
-  private last: LineHashListEntry | null = null
-  private byStoredLineIndex: { [key: number]: LineHashListEntry } = {}
+type MountedItem = Item & {
+  el: Element
+  // The classes that depend on the lines around it, and those lines.
+  extraClasses: string
+  prev?: LogLine
+  next?: LogLine
+}
 
-  lookup(line: LogLine): LineHashListEntry | null {
-    return this.byStoredLineIndex[line.storedLineIndex]
-  }
+// Leaves room for the lines that lead up to an alert.
+const keyStep = 1 / 8
 
-  lookupByStoredLineIndex(storedLineIndex: number): LineHashListEntry | null {
-    return this.byStoredLineIndex[storedLineIndex]
-  }
-
-  append(line: LogLine) {
-    let existing = this.byStoredLineIndex[line.storedLineIndex]
-    if (existing) {
-      existing.line = line
-    } else {
-      let last = this.last
-      let newEntry = { prev: last, line: line }
-      this.byStoredLineIndex[line.storedLineIndex] = newEntry
-      if (last) {
-        last.next = newEntry
-      }
-      this.last = newEntry
-    }
-  }
+function indexFromKey(items: Item[], key: number): number {
+  return indexFrom(items, key, (item) => item.key)
 }
 
 // The number of lines to render at a time.
 export const renderWindow = 250
+
+// New logs can arrive many times per second. Drawing them all at once is much
+// cheaper than drawing them as they come.
+const drawIntervalMs = 250
+
+// Time between two loads of older lines that are far from what the reader sees.
+const historyIntervalMs = 100
+
+// How far from the end of the log still counts as being at the end, so that
+// brushing a trackpad doesn't stop following.
+const endTolerancePx = 8
 
 // React is not a great system for rendering logs.
 // React has to build a virtual DOM, diffs the virtual DOM, and does
@@ -180,7 +192,21 @@ export const renderWindow = 250
 //
 // This means that we can't use other react components (like styled-components)
 // and have to use plain css + HTML.
-export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
+//
+// The LogStore has the only list of lines. The page shows one range of it, plus
+// the current build header, and renderBuffer() makes the page match:
+// - While following the log, the range is its newest lines.
+// - While reading, the range only grows: older lines load until the start of
+//   the log, and newer lines when the reader gets near them.
+//
+// The LogStore cuts old lines to save memory. While reading, lines that are on
+// the page stay there, so that the reader keeps their place.
+export class OverviewLogComponent extends Component<
+  OverviewLogComponentProps,
+  { hasNewer: boolean }
+> {
+  state = { hasNewer: false }
+
   autoscroll: boolean = true
   needsScrollToLine: boolean = false
 
@@ -189,6 +215,7 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
 
   // The blinking cursor at the end of the component.
   private cursorRef: React.RefObject<HTMLParagraphElement> = React.createRef()
+  private noticeRef: React.RefObject<HTMLDivElement> = React.createRef()
 
   // Track the scrollTop of the root element to see if the user is scrolling upwards.
   scrollTop: number = -1
@@ -199,15 +226,40 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
   // Timer for tracking render
   renderBufferRafId: number | null = null
 
-  // Lines to render at the end of the pane.
-  forwardBuffer: LogLine[] = []
+  // Timer for drawing new logs, and when we last drew.
+  private drawTimerId: number | null = null
+  private lastDrawMs: number = 0
 
-  // Lines to render at the start of the pane.
-  backwardBuffer: LogLine[] = []
+  // Timer for loading older lines.
+  private historyTimerId: number | null = null
 
-  private logCheckpoint: number = 0
+  // Draws again when the pane or its text changes size.
+  private resizeObserver?: ResizeObserver
 
-  private lineHashList: LineHashList = new LineHashList()
+  // What is on the page, in order of key.
+  private mounted: MountedItem[] = []
+
+  // The first item of the range on the page. The build header may be above it.
+  private firstKey: number = 0
+
+  // Everything up to this key has either been on the page or doesn't match the
+  // filter.
+  private shownThrough: number = 0
+
+  // How many lines to keep on the page while following.
+  private followLines: number = renderWindow
+
+  // Whether selected text is holding the page still.
+  private held: boolean = false
+
+  // The lines that match the filter, for one revision of the LogStore.
+  private matching: { revision: number; stars: string[]; items: Item[] } = {
+    revision: -1,
+    stars: [],
+    items: [],
+  }
+
+  private seenClearCount: number = 0
 
   private logDisplay: LogDisplay
 
@@ -216,8 +268,12 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
 
     this.logDisplay = new LogDisplay(props.filterSet)
     this.onScroll = this.onScroll.bind(this)
+    this.onKeyDown = this.onKeyDown.bind(this)
     this.onLogUpdate = this.onLogUpdate.bind(this)
+    this.onSelectionChange = this.onSelectionChange.bind(this)
+    this.maybeScheduleRender = this.maybeScheduleRender.bind(this)
     this.renderBuffer = this.renderBuffer.bind(this)
+    this.showNewest = this.showNewest.bind(this)
   }
 
   scrollCursorIntoView() {
@@ -226,39 +282,36 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
     }
   }
 
-  onLogUpdate(e: LogUpdateEvent) {
-    if (!this.rootRef.current || !this.cursorRef.current) {
+  onLogUpdate() {
+    if (this.drawTimerId) {
       return
     }
-
-    if (e.action === LogUpdateAction.truncate) {
-      this.resetRender()
+    let waitMs = this.lastDrawMs + drawIntervalMs - Date.now()
+    if (waitMs <= 0) {
+      this.maybeScheduleRender()
+      return
     }
-
-    this.readLogsFromLogStore()
+    this.drawTimerId = window.setTimeout(() => {
+      this.drawTimerId = null
+      this.maybeScheduleRender()
+    }, waitMs)
   }
 
   componentDidUpdate(prevProps: OverviewLogComponentProps) {
-    if (prevProps.logStore !== this.props.logStore) {
+    let logStoreChanged = prevProps.logStore !== this.props.logStore
+    if (logStoreChanged) {
       prevProps.logStore.removeUpdateListener(this.onLogUpdate)
       this.props.logStore.addUpdateListener(this.onLogUpdate)
     }
 
     if (
+      logStoreChanged ||
       prevProps.manifestName !== this.props.manifestName ||
       !filterSetsEqual(prevProps.filterSet, this.props.filterSet)
     ) {
-      this.resetRender()
-
-      if (typeof this.props.scrollToStoredLineIndex === "number") {
-        this.needsScrollToLine = true
-      }
-      this.autoscroll = !this.needsScrollToLine
-
-      this.readLogsFromLogStore()
-    } else if (prevProps.logStore !== this.props.logStore) {
-      this.resetRender()
-      this.readLogsFromLogStore()
+      // A new LogStore numbers its lines anew, so an old link means nothing.
+      this.resetRender(!logStoreChanged)
+      this.maybeScheduleRender()
     }
   }
 
@@ -268,32 +321,64 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
       return
     }
 
-    if (typeof this.props.scrollToStoredLineIndex == "number") {
-      this.needsScrollToLine = true
-    }
-    this.autoscroll = !this.needsScrollToLine
-
     rootEl.addEventListener("scroll", this.onScroll, {
       passive: true,
     })
-    this.resetRender()
-    this.readLogsFromLogStore()
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(this.maybeScheduleRender)
+      this.resizeObserver.observe(rootEl)
+      // The cursor is as wide as the lines and scales with their text.
+      this.resizeObserver.observe(this.cursorRef.current!)
+    }
+    document.addEventListener("selectionchange", this.onSelectionChange)
+    this.resetRender(true)
+    this.maybeScheduleRender()
 
     this.props.logStore.addUpdateListener(this.onLogUpdate)
   }
 
   componentWillUnmount() {
     this.props.logStore.removeUpdateListener(this.onLogUpdate)
+    this.resizeObserver?.disconnect()
+    document.removeEventListener("selectionchange", this.onSelectionChange)
+    this.cancelTimers()
 
     let rootEl = this.rootRef.current
     if (!rootEl) {
       return
     }
     rootEl.removeEventListener("scroll", this.onScroll)
+  }
 
+  private cancelTimers() {
+    if (this.historyTimerId) {
+      window.clearTimeout(this.historyTimerId)
+      this.historyTimerId = null
+    }
+    if (this.drawTimerId) {
+      window.clearTimeout(this.drawTimerId)
+      this.drawTimerId = null
+    }
+    if (this.renderBufferRafId) {
+      this.props.raf.cancelAnimationFrame(this.renderBufferRafId)
+      this.renderBufferRafId = 0
+    }
     if (this.autoscrollRafId) {
       this.props.raf.cancelAnimationFrame(this.autoscrollRafId)
+      this.autoscrollRafId = 0
     }
+  }
+
+  // How far the end of the log is below the bottom of the pane.
+  private distanceToEnd(): number {
+    let rootEl = this.rootRef.current
+    return rootEl.scrollHeight - rootEl.clientHeight - rootEl.scrollTop
+  }
+
+  // Whether the reader could soon scroll past the first line on the page.
+  private isNearStart(): boolean {
+    let { scrollTop, clientHeight } = this.rootRef.current
+    return scrollTop < 2 * clientHeight
   }
 
   onScroll() {
@@ -304,37 +389,70 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
 
     let scrollTop = rootEl.scrollTop
     let oldScrollTop = this.scrollTop
-    let autoscroll = this.autoscroll
 
     this.scrollTop = scrollTop
-    if (oldScrollTop === -1 || oldScrollTop === scrollTop) {
+    if (oldScrollTop === -1) {
       return
     }
 
-    // If we're scrolled horizontally, cancel the autoscroll.
-    if (rootEl.scrollLeft > 0) {
-      if (this.autoscroll) {
+    if (this.autoscroll) {
+      // The browser also scrolls up when the text shrinks or the pane grows.
+      // Then we're still at the end.
+      let scrolledUp =
+        scrollTop < oldScrollTop && this.distanceToEnd() > endTolerancePx
+      let scrolledSideways = scrollTop !== oldScrollTop && rootEl.scrollLeft > 0
+      if (scrolledUp || scrolledSideways) {
         this.autoscroll = false
         this.maybeScheduleRender()
       }
       return
     }
 
-    // If we're autoscrolling, and the user scrolled up,
-    // cancel the autoscroll.
-    if (autoscroll && scrollTop < oldScrollTop) {
-      if (this.autoscroll) {
-        this.autoscroll = false
+    // If we're not autoscrolling, and the user scrolled down or back from the
+    // side, we may have to re-engage the autoscroll.
+    if (scrollTop >= oldScrollTop) {
+      if (this.state.hasNewer) {
         this.maybeScheduleRender()
       }
-      return
-    }
-
-    // If we're not autoscrolling, and the user scrolled down,
-    // we may have to re-engage the autoscroll.
-    if (!autoscroll && scrollTop > oldScrollTop) {
       this.maybeEngageAutoscroll()
+    } else if (this.historyTimerId && this.isNearStart()) {
+      this.maybeScheduleRender()
     }
+  }
+
+  onKeyDown(e: React.KeyboardEvent) {
+    let hasModifier = e.shiftKey || e.ctrlKey || e.altKey || e.metaKey
+    if (e.key === "End" && !hasModifier && this.state.hasNewer) {
+      e.preventDefault()
+      this.showNewest()
+    }
+  }
+
+  onSelectionChange() {
+    if (this.held && !this.hasSelection()) {
+      this.maybeScheduleRender()
+    }
+  }
+
+  // Whether any text in the pane is selected, wherever the selection began.
+  private hasSelection(): boolean {
+    let selection = document.getSelection()
+    return (
+      !!selection &&
+      !selection.isCollapsed &&
+      selection.containsNode(this.rootRef.current, true)
+    )
+  }
+
+  // Go to the end of the log, and follow it.
+  showNewest() {
+    if (this.hasSelection()) {
+      document.getSelection()?.removeAllRanges()
+    }
+    this.rootRef.current.scrollLeft = 0
+    this.needsScrollToLine = false
+    this.autoscroll = true
+    this.maybeScheduleRender()
   }
 
   private maybeEngageAutoscroll() {
@@ -353,9 +471,10 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
     }
 
     this.autoscrollRafId = this.props.raf.requestAnimationFrame(() => {
-      let autoscroll = this.computeAutoScroll()
-      if (autoscroll) {
+      this.autoscrollRafId = 0
+      if (!this.state.hasNewer && this.computeAutoScroll()) {
         this.autoscroll = true
+        this.maybeScheduleRender()
       }
     })
   }
@@ -385,65 +504,23 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
     return lastElInView
   }
 
-  resetRender() {
-    let root = this.rootRef.current
-    let cursor = this.cursorRef.current
-    if (root) {
-      while (root.firstChild != cursor) {
-        root.removeChild(root.firstChild)
-      }
-    }
+  // Empty the page, and start over from the props.
+  resetRender(useLink: boolean) {
+    this.cancelTimers()
+    this.mounted.forEach(({ el }) => el.remove())
 
-    this.lineHashList = new LineHashList()
-    this.logDisplay = new LogDisplay(this.props.filterSet)
-    this.logCheckpoint = 0
+    this.mounted = []
+    this.firstKey = 0
+    this.shownThrough = 0
+    this.followLines = renderWindow
+    this.held = false
+    this.matching.revision = -1
+    this.seenClearCount = this.props.logStore.clearCount
     this.scrollTop = -1
 
-    if (this.renderBufferRafId) {
-      this.props.raf.cancelAnimationFrame(this.renderBufferRafId)
-      this.renderBufferRafId = 0
-    }
-
-    if (this.autoscrollRafId) {
-      this.props.raf.cancelAnimationFrame(this.autoscrollRafId)
-      this.autoscrollRafId = 0
-    }
-  }
-
-  // Render new logs that have come in since the current checkpoint.
-  readLogsFromLogStore() {
-    let mn = this.props.manifestName
-    let logStore = this.props.logStore
-    let startCheckpoint = this.logCheckpoint
-
-    let patch = mn
-      ? mn === ResourceName.starred
-        ? logStore.starredLogPatchSet(
-            this.props.starredResources,
-            startCheckpoint
-          )
-        : logStore.manifestLogPatchSet(mn, startCheckpoint)
-      : logStore.allLogPatchSet(startCheckpoint)
-
-    let lines = this.logDisplay.filterLines(patch.lines)
-
-    this.logCheckpoint = patch.checkpoint
-    lines.forEach((line) => this.lineHashList.append(line))
-
-    if (startCheckpoint) {
-      // If this is an incremental render, put the lines in the forward buffer.
-      lines.forEach((line) => {
-        this.forwardBuffer.push(line)
-      })
-    } else {
-      // If this is the first render, put the lines in the backward buffer, so
-      // that the last lines get rendered first.
-      lines.forEach((line) => {
-        this.backwardBuffer.push(line)
-      })
-    }
-
-    this.maybeScheduleRender()
+    this.needsScrollToLine =
+      useLink && typeof this.props.scrollToLineId === "number"
+    this.autoscroll = !this.needsScrollToLine
   }
 
   // Schedule a render job if there's not one already scheduled.
@@ -454,93 +531,300 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
     )
   }
 
-  shouldRenderForwardBuffer(): boolean {
-    return this.forwardBuffer.length > 0
+  private spans() {
+    let { manifestName, logStore, starredResources } = this.props
+    if (!manifestName) {
+      return logStore.allSpans()
+    }
+    if (manifestName === ResourceName.starred) {
+      return Object.assign(
+        {},
+        ...starredResources.map((mn) => logStore.spansForManifest(mn))
+      ) as ReturnType<LogStore["allSpans"]>
+    }
+    return logStore.spansForManifest(manifestName)
   }
 
-  // When we're in autoscrolling mode, rendering the backwards buffer makes the
-  // screen jiggle, because we have to render a few rows, then scroll down, then
-  // render a few rows, then scroll down.
-  //
-  // So when in autoscrol mode, only render until we have the "last window" of logs.
-  shouldRenderBackwardBuffer(): boolean {
-    if (this.backwardBuffer.length == 0) {
-      // Skip rendering if there's no lines in the buffer.
-      return false
+  // The lines that match the filter.
+  private matchingItems(): Item[] {
+    let { logStore, starredResources, filterSet } = this.props
+    if (
+      this.matching.revision !== logStore.revision ||
+      this.matching.stars !== starredResources
+    ) {
+      // A LogDisplay remembers lines between calls, so start with a new one.
+      this.logDisplay = new LogDisplay(filterSet)
+      let lines = this.logDisplay.filterLines(
+        logStore.logHelper(this.spans(), 0).lines
+      )
+      let items = lines.map((line) => ({ key: line.id, line }))
+      if (this.logDisplay.shouldDisplayPrologues()) {
+        for (let i = items.length - 2; i >= 0; i--) {
+          if (!this.logDisplay.matchesFilter(lines[i])) {
+            items[i].key = items[i + 1].key - keyStep
+          }
+        }
+      }
+      this.matching = {
+        revision: logStore.revision,
+        stars: starredResources,
+        items,
+      }
     }
-
-    if (!this.autoscroll) {
-      // Do render if we're scrolling up.
-      return true
-    }
-
-    // In autoscroll mode, only render if there aren't enough lines to fill the viewport.
-    return this.rootRef.current.scrollTop == 0
+    return this.matching.items
   }
 
-  // We have two render buffers:
-  // - a buffer of newer logs that we haven't rendered yet.
-  // - a buffer of older logs that we haven't rendered yet.
-  // First, process the newer logs.
-  // If we're out of new logs to render, go back through the old logs.
+  // What the page can show. While reading, that includes lines that the LogStore
+  // has cut since they came on the page, up to the size of a full LogStore.
+  private displayItems(): Item[] {
+    let matching = this.matchingItems()
+    if (this.autoscroll) {
+      return matching
+    }
+
+    let { logStore } = this.props
+    let budget = logStore.maxLogLength
+    let result: Item[] = []
+    let next = matching.length - 1
+    for (let i = this.mounted.length - 1; i >= 0; i--) {
+      let { key, line } = this.mounted[i]
+      while (next >= 0 && matching[next].key > key) {
+        result.push(matching[next--])
+      }
+      if (matching[next]?.key !== key && !logStore.hasLine(line.id)) {
+        budget -= Math.max(line.text.length, minLineLength)
+        if (budget >= 0) {
+          result.push({ key, line })
+        }
+      }
+    }
+    while (next >= 0) {
+      result.push(matching[next--])
+    }
+    return result.reverse()
+  }
+
+  // The range of items that belongs on the page now. `end` is exclusive.
+  private chooseRange(
+    items: Item[],
+    isNearEnd: boolean
+  ): { start: number; end: number } {
+    if (this.needsScrollToLine && items.length) {
+      let id = this.props.scrollToLineId
+      let index = items.findIndex(({ line }) => line.id === id)
+      if (index !== -1) {
+        return {
+          start: Math.max(0, index - renderWindow),
+          end: Math.min(items.length, index + renderWindow),
+        }
+      }
+      // The line has been cut, or doesn't match the filter.
+      this.needsScrollToLine = false
+      this.autoscroll = true
+    }
+
+    let newest = Math.max(0, items.length - this.followLines)
+    if (!this.mounted.length) {
+      return { start: newest, end: items.length }
+    }
+
+    let start = indexFromKey(items, this.firstKey)
+    if (this.autoscroll) {
+      let tooMany = items.length - start > 2 * this.followLines
+      return {
+        start: tooMany ? newest : Math.min(start, newest),
+        end: items.length,
+      }
+    }
+
+    let end = indexFromKey(items, this.shownThrough)
+    if (items[end]?.key === this.shownThrough) {
+      end++
+    }
+    if (isNearEnd) {
+      end = Math.min(items.length, end + renderWindow)
+    }
+    return { start: Math.max(0, start - renderWindow), end }
+  }
+
+  // Make the page match the LogStore.
   //
   // Each invocation of this method renders up to 2x renderWindow logs.
   // If there are still logs left to render, it yields the thread and schedules
   // another render.
   renderBuffer() {
     this.renderBufferRafId = 0
+    this.lastDrawMs = Date.now()
 
     let root = this.rootRef.current
-    let cursor = this.cursorRef.current
-    if (!root || !cursor) {
+    if (!root || !this.cursorRef.current) {
       return
     }
 
-    if (
-      !this.shouldRenderForwardBuffer() &&
-      !this.shouldRenderBackwardBuffer()
-    ) {
+    let { logStore } = this.props
+    if (this.seenClearCount !== logStore.clearCount) {
+      this.resetRender(false)
+    }
+
+    let items = this.displayItems()
+    this.held = this.mounted.length > 0 && this.hasSelection()
+    if (this.held) {
+      // Any change to the page could lose the selection.
+      let lastKey = items[items.length - 1]?.key ?? 0
+      this.setHasNewer(lastKey > this.shownThrough)
+      this.showNotice(items)
       return
     }
 
-    // Render the lines in the forward buffer first.
-    let forwardLines = this.forwardBuffer.slice(0, renderWindow)
-    this.forwardBuffer = this.forwardBuffer.slice(renderWindow)
-    for (let i = 0; i < forwardLines.length; i++) {
-      let line = forwardLines[i]
-      this.renderLineHelper(line)
-    }
+    // After a change to the page, these would make the browser lay it out twice.
+    let isNearStart = this.isNearStart()
+    let isNearEnd = this.distanceToEnd() <= root.clientHeight
 
-    if (this.shouldRenderBackwardBuffer()) {
-      let backwardStart = Math.max(0, this.backwardBuffer.length - renderWindow)
-      let backwardLines = this.backwardBuffer.slice(backwardStart)
-      this.backwardBuffer = this.backwardBuffer.slice(0, backwardStart)
+    let { start, end } = this.chooseRange(items, isNearEnd)
+    this.mountItems(items, start, end)
 
-      for (let i = backwardLines.length - 1; i >= 0; i--) {
-        let line = backwardLines[i]
-        this.renderLineHelper(line)
-      }
-    }
+    this.firstKey = items[start]?.key ?? 0
+    this.shownThrough =
+      end < items.length
+        ? Math.max(this.shownThrough, items[end - 1]?.key ?? 0)
+        : logStore.lastSegmentId
+    this.setHasNewer(end < items.length)
+    this.showNotice(items)
 
     if (this.autoscroll) {
       this.scrollCursorIntoView()
-    }
-
-    if (this.needsScrollToLine) {
-      let entry = this.lineHashList.lookupByStoredLineIndex(
-        this.props.scrollToStoredLineIndex as number
-      )
-      if (entry?.el) {
-        entry.el.scrollIntoView({ block: "center" })
-        this.needsScrollToLine = false
+      if (start > 0 && root.scrollHeight < 2 * root.clientHeight) {
+        // Not enough to fill the pane, with some room to scroll up.
+        this.followLines *= 2
+        this.maybeScheduleRender()
+      } else if (root.scrollHeight > 8 * root.clientHeight) {
+        this.followLines = Math.max(renderWindow, this.followLines / 2)
       }
+      return
     }
 
-    if (this.shouldRenderForwardBuffer() || this.shouldRenderBackwardBuffer()) {
-      this.renderBufferRafId = this.props.raf.requestAnimationFrame(
-        this.renderBuffer
-      )
+    if (this.needsScrollToLine && items.length) {
+      this.mounted
+        .find(({ line }) => line.id === this.props.scrollToLineId)
+        ?.el.scrollIntoView({ block: "center" })
+      this.needsScrollToLine = false
     }
+
+    if ((start > 0 && isNearStart) || (end < items.length && isNearEnd)) {
+      this.maybeScheduleRender()
+    } else if (start > 0 && !this.historyTimerId) {
+      this.historyTimerId = window.setTimeout(() => {
+        this.historyTimerId = null
+        // Safari has no requestIdleCallback.
+        let whenIdle = window.requestIdleCallback ?? window.setTimeout
+        whenIdle(this.maybeScheduleRender)
+      }, historyIntervalMs)
+    }
+  }
+
+  // While reading, says what is missing from the page.
+  private showNotice(items: Item[]) {
+    let text = ""
+    if (this.autoscroll) {
+      text = ""
+    } else if (items[0]?.key < this.firstKey) {
+      text = "loading older lines…"
+    } else if (this.hasCut()) {
+      text = "some lines are no longer kept on this page"
+    }
+    let notice = this.noticeRef.current!
+    if (notice.textContent !== text) {
+      notice.textContent = text
+    }
+  }
+
+  // Whether the LogStore has cut any line of the logs shown here.
+  private hasCut(): boolean {
+    return Object.values(this.spans()).some(
+      ({ hasCut, spanId }) =>
+        hasCut && this.logDisplay.matchesSourceFilter(spanId)
+    )
+  }
+
+  private setHasNewer(hasNewer: boolean) {
+    if (this.state.hasNewer !== hasNewer) {
+      this.setState({ hasNewer })
+    }
+  }
+
+  // The newest build header, unless it is in the range itself.
+  private headerAbove(items: Item[], start: number, end: number): number[] {
+    let mn = this.props.manifestName
+    if (!mn || mn === ResourceName.starred) {
+      return []
+    }
+    let i = end - 1
+    while (i >= 0 && items[i].line.buildEvent !== "init") {
+      i--
+    }
+    return i >= 0 && i < start ? [i] : []
+  }
+
+  // Put exactly this range and the current build header on the page. Elements
+  // of lines that were there and haven't changed stay as they are.
+  private mountItems(items: Item[], start: number, end: number) {
+    let old = this.mounted
+    let nextOld = 0
+    this.mounted = []
+
+    // Elements that go next to each other are inserted in one piece.
+    let added = document.createDocumentFragment()
+    let addedCount = 0
+
+    let mount = (i: number) => {
+      let { key, line } = items[i]
+      let prev = items[i - 1]?.line
+      let next = items[i + 1]?.line
+      while (old[nextOld]?.key < key) {
+        old[nextOld++].el.remove()
+      }
+
+      let existing = old[nextOld]?.key === key ? old[nextOld++] : null
+      if (existing && addedCount) {
+        existing.el.before(added)
+        addedCount = 0
+      }
+      if (
+        existing &&
+        existing.line === line &&
+        existing.prev === prev &&
+        existing.next === next
+      ) {
+        this.mounted.push(existing)
+        return
+      }
+
+      let extraClasses = this.extraClasses(prev, line, next)
+      let el = existing?.el
+      if (
+        !el ||
+        existing?.line.text !== line.text ||
+        existing?.extraClasses !== extraClasses
+      ) {
+        el = this.newMountedEl(line, extraClasses)
+        if (existing) {
+          existing.el.replaceWith(el)
+        } else {
+          added.append(el)
+          addedCount++
+        }
+      }
+      this.mounted.push({ key, line, el, extraClasses, prev, next })
+    }
+
+    this.headerAbove(items, start, end).forEach(mount)
+    for (let i = start; i < end; i++) {
+      mount(i)
+    }
+    while (nextOld < old.length) {
+      old[nextOld++].el.remove()
+    }
+    this.cursorRef.current?.before(added)
   }
 
   // Creates a DOM element with a permalink to an alert.
@@ -549,117 +833,81 @@ export class OverviewLogComponent extends Component<OverviewLogComponentProps> {
     div.className = "LogLine-alertNav"
     div.innerHTML = "… (more) …"
     div.onclick = (e) => {
-      let storedLineIndex = line.storedLineIndex
       this.props.navigate(
         this.props.pathBuilder.encpath`/r/${line.manifestName}/overview`,
-        { state: { storedLineIndex } }
+        { state: { lineId: line.id } }
       )
     }
     return div
   }
 
-  // Helper function for rendering lines. Returns true if the line was
-  // successfully rendered.
-  //
-  // If the line has already been rendered, replace the rendered line.
-  //
-  // If it hasn't been rendered, but the next line has, put it before the next line.
-  //
-  // If it hasn't been rendered, but the previous line has, put it after the previous line.
-  //
-  // Otherwise, iterate through the lines until we find a place to put it.
-  renderLineHelper(line: LogLine) {
-    let entry = this.lineHashList.lookup(line)
-    if (!entry) {
-      // If the entry has been removed from the hash list for some reason,
-      // just ignore it.
-      return
-    }
-
-    let shouldDisplayPrologues = this.logDisplay.shouldDisplayPrologues()
-    let mn = this.props.manifestName
-    let showManifestName = !mn || mn === ResourceName.starred
-    let prevManifestName = entry.prev?.line.manifestName || ""
-
+  // The classes of a line that depend on the lines around it.
+  private extraClasses(
+    prev: LogLine | undefined,
+    line: LogLine,
+    next: LogLine | undefined
+  ): string {
     let extraClasses = []
-    let isContextChange = !!entry.prev && prevManifestName !== line.manifestName
-    if (isContextChange) {
+    if (prev && prev.manifestName !== line.manifestName) {
       extraClasses.push("is-contextChange")
     }
 
-    let isEndOfAlert =
-      shouldDisplayPrologues &&
-      this.logDisplay.matchesLevelFilter(line) &&
-      (!entry.next || entry.next?.line.level !== line.level)
-    if (isEndOfAlert) {
+    if (!this.logDisplay.shouldDisplayPrologues()) {
+      return extraClasses.join(" ")
+    }
+
+    // Lines that don't match are here because they lead up to one that does.
+    let display = this.logDisplay
+    let matches = display.matchesLevelFilter(line)
+    if (matches && next?.level !== line.level) {
       extraClasses.push("is-endOfAlert")
     }
-
-    let isStartOfAlert =
-      shouldDisplayPrologues &&
+    if (
+      !matches &&
       !line.buildEvent &&
-      !this.logDisplay.matchesLevelFilter(line) &&
-      (!entry.prev ||
-        this.logDisplay.matchesLevelFilter(entry.prev.line) ||
-        entry.prev.line.buildEvent)
-    if (isStartOfAlert) {
+      (!prev || display.matchesLevelFilter(prev) || prev.buildEvent)
+    ) {
       extraClasses.push("is-startOfAlert")
     }
+    return extraClasses.join(" ")
+  }
 
-    let lineEl = newLineEl(entry.line, showManifestName, extraClasses)
-    if (isStartOfAlert) {
-      lineEl.appendChild(this.newAlertNavEl(entry.line))
+  private newMountedEl(line: LogLine, extraClasses: string): Element {
+    let mn = this.props.manifestName
+    let showManifestName = !mn || mn === ResourceName.starred
+    let classes = extraClasses ? extraClasses.split(" ") : []
+    let el = newLineEl(line, showManifestName, classes)
+    if (classes.includes("is-startOfAlert")) {
+      el.appendChild(this.newAlertNavEl(line))
     }
-
-    let root = this.rootRef.current
-    let existingLineEl = entry.el
-    if (existingLineEl) {
-      root.replaceChild(lineEl, existingLineEl)
-      entry.el = lineEl
-      return
-    }
-
-    let nextEl = entry.next?.el
-    if (nextEl) {
-      root.insertBefore(lineEl, nextEl)
-      entry.el = lineEl
-      return
-    }
-
-    let prevEl = entry.prev?.el
-    if (prevEl) {
-      root.insertBefore(lineEl, prevEl.nextSibling)
-      entry.el = lineEl
-      return
-    }
-
-    // In the worst case scenario, we iterate through all lines to find a suitable place.
-    let cursor = this.cursorRef.current
-    for (let i = 0; i < root.children.length; i++) {
-      let child = root.children[i]
-      if (
-        child == cursor ||
-        Number(child.getAttribute("data-sl-index")) > line.storedLineIndex
-      ) {
-        root.insertBefore(lineEl, child)
-        entry.el = lineEl
-        return
-      }
-    }
+    return el
   }
 
   render() {
     return (
-      <LogPaneRoot ref={this.rootRef} aria-label="Log pane">
-        <LogEnd key="logEnd" className="logEnd" ref={this.cursorRef}>
-          &#9608;
-        </LogEnd>
-      </LogPaneRoot>
+      <LogPaneFrame>
+        <LogPaneRoot
+          ref={this.rootRef}
+          aria-label="Log pane"
+          tabIndex={0}
+          onKeyDown={this.onKeyDown}
+        >
+          <div className="LogLine-notice" ref={this.noticeRef} />
+          <LogEnd key="logEnd" className="logEnd" ref={this.cursorRef}>
+            &#9608;
+          </LogEnd>
+        </LogPaneRoot>
+        {this.state.hasNewer && (
+          <NewerLinesButton type="button" onClick={this.showNewest}>
+            ↓ Newer lines
+          </NewerLinesButton>
+        )}
+      </LogPaneFrame>
     )
   }
 }
 
-type OverviewLogPaneProps = {
+export type OverviewLogPaneProps = {
   manifestName: string
   filterSet: FilterSet
   // Test-only: capture the underlying class component instance. React 18
@@ -685,7 +933,7 @@ export default function OverviewLogPane(props: OverviewLogPaneProps) {
       raf={raf}
       filterSet={props.filterSet}
       navigate={navigate}
-      scrollToStoredLineIndex={location?.state?.storedLineIndex}
+      scrollToLineId={location?.state?.lineId}
       starredResources={starredContext.starredResources}
     />
   )

@@ -17,6 +17,7 @@ export function logLinesFromString(
       level: "INFO",
       spanId: "",
       storedLineIndex: 0,
+      id: 0,
     }
   })
 }
@@ -100,15 +101,22 @@ export class LogDisplay {
       return true
     }
 
-    let source = this.filterSet.source
-    if (source === FilterSource.runtime && isBuildSpanId(line.spanId)) {
-      return false
-    }
-    if (source === FilterSource.build && !isBuildSpanId(line.spanId)) {
-      return false
-    }
+    return (
+      this.matchesSourceFilter(line.spanId) &&
+      this.matchesLevelFilter(line) &&
+      this.matchesTermFilter(line)
+    )
+  }
 
-    return this.matchesLevelFilter(line) && this.matchesTermFilter(line)
+  matchesSourceFilter(spanId: string): boolean {
+    let source = this.filterSet.source
+    if (source === FilterSource.runtime && isBuildSpanId(spanId)) {
+      return false
+    }
+    if (source === FilterSource.build && !isBuildSpanId(spanId)) {
+      return false
+    }
+    return true
   }
 
   trackPrologueLine(line: LogLine) {

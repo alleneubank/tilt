@@ -136,3 +136,15 @@
     border-left: $logLine-gutter-width solid $color-blue-dark;
   }
 }
+
+// Says what is missing from the page while the reader scrolls. It lies over a
+// build header, and leaves the header's text free.
+.LogLine-notice {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  width: max-content;
+  margin: 0 auto;
+  color: $color-gray-lightest;
+  background-color: $color-gray-10;
+}
