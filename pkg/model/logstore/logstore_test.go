@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/tilt-dev/tilt/pkg/logger"
 	"github.com/tilt-dev/tilt/pkg/model"
@@ -304,6 +305,71 @@ func TestContinuingStringAfterLimit(t *testing.T) {
 	assert.Equal(t, "jklmnopqr\n", l.ContinuingString(c1))
 	assert.Equal(t, "jklmnopqr\n", l.ContinuingString(c2))
 	assert.Equal(t, "jklmnopqr\n", l.ContinuingString(c3))
+}
+
+// A quiet program logs beside a noisy one, and the log is cut before a reader has
+// received all of it. The reader must still get every line of the quiet program,
+// and no line twice.
+func TestReadersGetEachLineOnceAfterCuts(t *testing.T) {
+	// Each returns the text that is new since the checkpoint.
+	readers := map[string]func(l *LogStore, c Checkpoint) string{
+		"web page": func(l *LogStore, c Checkpoint) string {
+			list, err := l.ToLogList(c)
+			require.NoError(t, err)
+			var sb strings.Builder
+			for _, segment := range list.Segments {
+				sb.WriteString(segment.Text)
+			}
+			if len(list.Segments) > 0 {
+				// Clients rely on this to skip lines that they already have.
+				require.Equal(t, len(list.Segments), int(list.ToCheckpoint-list.FromCheckpoint))
+				require.GreaterOrEqual(t, list.FromCheckpoint, int32(c))
+				require.Equal(t, int32(l.Checkpoint()), list.ToCheckpoint)
+			}
+			return sb.String()
+		},
+		"terminal": func(l *LogStore, c Checkpoint) string {
+			return linesToString(l.ContinuingLinesWithOptions(c, LineOptions{SuppressPrefix: true}))
+		},
+	}
+
+	for name, read := range readers {
+		for _, linesPerRead := range []int{1, 30, 100, 1000} {
+			t.Run(fmt.Sprintf("%s, every %d lines", name, linesPerRead), func(t *testing.T) {
+				l := NewLogStore()
+				l.maxLogLengthInBytes = 2000
+
+				var checkpoint Checkpoint
+				var received strings.Builder
+				var quiet []string
+				for i := 1; i <= 3000; i++ {
+					if i%100 == 50 {
+						line := fmt.Sprintf("%04d quiet", i)
+						quiet = append(quiet, line)
+						l.Append(newTestLogEvent("quiet", time.Unix(int64(i), 0), line+"\n"), nil)
+					} else {
+						l.Append(newTestLogEvent("noisy", time.Unix(int64(i), 0), fmt.Sprintf("%04d noisy\n", i)), nil)
+					}
+					if i%linesPerRead == 0 {
+						received.WriteString(read(l, checkpoint))
+						checkpoint = l.Checkpoint()
+					}
+				}
+
+				var receivedQuiet []string
+				previous := ""
+				for _, line := range strings.Split(strings.TrimSpace(received.String()), "\n") {
+					require.Greater(t, line, previous, "repeated, or out of order")
+					previous = line
+					if strings.HasSuffix(line, "quiet") {
+						receivedQuiet = append(receivedQuiet, line)
+					}
+				}
+				require.Equal(t, strings.Count(l.ManifestLog("quiet"), "\n"), len(quiet), "the quiet log is not cut")
+				require.Equal(t, quiet, receivedQuiet)
+			})
+		}
+	}
 }
 
 func TestManifestLog(t *testing.T) {

@@ -55,6 +55,9 @@ type LogSegment struct {
 	//        warning1, line2
 	// Anchor warning2, line1
 	Anchor bool
+
+	// Where this segment comes in the order of all segments ever added.
+	checkpoint Checkpoint
 }
 
 // Whether these two log segments may be printed on the same line
@@ -141,7 +144,8 @@ type LogEvent interface {
 // An abstract checkpoint in the log store, so we can
 // ask questions like "give me all logs since checkpoint X" and
 // "scrub everything since checkpoint Y". In practice, this
-// is just an index into the segment slice.
+// is the number of segments added before it. It stays valid
+// when the log is truncated, whichever segments that removes.
 type Checkpoint int
 
 // A central place for storing logs. Not thread-safe.
@@ -165,8 +169,8 @@ type LogStore struct {
 	// for testing.
 	maxLogLengthInBytes int
 
-	// If the log is truncated, we need to adjust all checkpoints
-	checkpointOffset Checkpoint
+	// The checkpoint that the next segment will get.
+	nextCheckpoint Checkpoint
 }
 
 func NewLogStoreForTesting(msg string) *LogStore {
@@ -185,22 +189,14 @@ func NewLogStore() *LogStore {
 }
 
 func (s *LogStore) Checkpoint() Checkpoint {
-	return s.checkpointFromIndex(len(s.segments))
+	return s.nextCheckpoint
 }
 
-func (s *LogStore) checkpointFromIndex(index int) Checkpoint {
-	return Checkpoint(index) + s.checkpointOffset
-}
-
+// The index of the first segment that was added at or after the checkpoint.
 func (s *LogStore) checkpointToIndex(c Checkpoint) int {
-	index := int(c - s.checkpointOffset)
-	if index < 0 {
-		return 0
-	}
-	if index > len(s.segments) {
-		return len(s.segments)
-	}
-	return index
+	return sort.Search(len(s.segments), func(i int) bool {
+		return s.segments[i].checkpoint >= c
+	})
 }
 
 // Find the greatest index < index corresponding to a log matching one of the manifests in mns.
@@ -281,6 +277,11 @@ func (s *LogStore) Append(le LogEvent, secrets model.SecretSet) {
 	}
 
 	added[0].ContinuesLine = s.computeContinuesLine(added[0], span)
+
+	for i := range added {
+		added[i].checkpoint = s.nextCheckpoint
+		s.nextCheckpoint++
+	}
 
 	s.segments = append(s.segments, added...)
 	span.LastSegmentIndex = len(s.segments) - 1
@@ -564,11 +565,15 @@ func (s *LogStore) ToLogList(fromCheckpoint Checkpoint) (*webview.LogList, error
 		})
 	}
 
+	// Clients skip segments that they already have by counting from
+	// FromCheckpoint, so the interval must be as long as the list, even if
+	// segments in between were truncated.
+	toCheckpoint := s.Checkpoint()
 	return &webview.LogList{
 		Spans:          spans,
 		Segments:       segments,
-		FromCheckpoint: int32(s.checkpointFromIndex(startIndex)),
-		ToCheckpoint:   int32(s.Checkpoint()),
+		FromCheckpoint: int32(toCheckpoint) - int32(len(segments)),
+		ToCheckpoint:   int32(toCheckpoint),
 	}, nil
 }
 
@@ -833,13 +838,11 @@ func (s *LogStore) ensureMaxLength() {
 	// Lastly, go through all the segments, and truncate the manifests
 	// where we said we would.
 	newSegments := make([]LogSegment, 0, len(s.segments)/2)
-	trimmedSegmentCount := 0
 	for i := len(s.segments) - 1; i >= 0; i-- {
 		segment := s.segments[i]
 		mn := s.spans[segment.SpanID].ManifestName
 		manifestWeightMap[mn].byteCount -= segment.Len()
 		if manifestWeightMap[mn].byteCount < 0 {
-			trimmedSegmentCount++
 			continue
 		}
 
@@ -847,7 +850,6 @@ func (s *LogStore) ensureMaxLength() {
 	}
 
 	reverseLogSegments(newSegments)
-	s.checkpointOffset += Checkpoint(trimmedSegmentCount)
 	s.segments = newSegments
 	s.recomputeDerivedValues()
 }
